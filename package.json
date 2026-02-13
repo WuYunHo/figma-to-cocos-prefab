@@ -1,0 +1,13 @@
+{
+  "name": "figma-to-cocos-prefab",
+  "version": "1.0.0",
+  "description": "Figma plugin to export designs as Cocos Creator prefabs",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch"
+  },
+  "devDependencies": {
+    "@figma/plugin-typings": "^1.0.0",
+    "typescript": "^5.0.0"
+  }
+}

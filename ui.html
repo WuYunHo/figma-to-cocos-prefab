@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      padding: 16px;
+      margin: 0;
+    }
+    button {
+      width: 100%;
+      padding: 12px;
+      background: #18A0FB;
+      color: white;
+      border: none;
+      border-radius: 4px;
+      font-size: 14px;
+      cursor: pointer;
+      margin-bottom: 8px;
+    }
+    button:hover {
+      background: #1590e0;
+    }
+    button.secondary {
+      background: #5c5c5c;
+    }
+    button.secondary:hover {
+      background: #4a4a4a;
+    }
+    .info {
+      font-size: 12px;
+      color: #666;
+      margin-top: 8px;
+    }
+    .status {
+      font-size: 12px;
+      color: #18A0FB;
+      margin-top: 8px;
+      min-height: 18px;
+    }
+  </style>
+</head>
+<body>
+  <h3>Figma to Cocos</h3>
+  <p class="info">选择 Frame 或组件后点击导出</p>
+  <button id="export">导出为 Cocos 预制体</button>
+  <button id="exportImages" class="secondary">导出所有图片</button>
+  <button id="close">关闭</button>
+  <div id="status" class="status"></div>
+  
+  <script>
+    const statusEl = document.getElementById('status');
+    
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+    
+    // 发送消息到插件主代码
+    document.getElementById('export').onclick = () => {
+      parent.postMessage({ pluginMessage: { type: 'export' } }, '*');
+    };
+    
+    document.getElementById('exportImages').onclick = () => {
+      setStatus('正在收集图片...');
+      parent.postMessage({ pluginMessage: { type: 'export-images' } }, '*');
+    };
+    
+    document.getElementById('close').onclick = () => {
+      parent.postMessage({ pluginMessage: { type: 'close' } }, '*');
+    };
+    
+    // 下载单个文件
+    function downloadFile(filename, data, type) {
+      const blob = new Blob([data], { type: type });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+    
+    // 接收来自 code.ts 的消息
+    window.addEventListener('message', async (event) => {
+      if (event.data && event.data.pluginMessage) {
+        const msg = event.data.pluginMessage;
+        
+        if (msg.type === 'export-prefab') {
+          const data = msg.data;
+          const name = msg.name;
+          
+          // 创建下载链接
+          const blob = new Blob([data], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${name}.prefab`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+        }
+        
+        if (msg.type === 'export-images-ready') {
+          const images = msg.images;
+          
+          if (images.length === 0) {
+            setStatus('未找到任何图片');
+            return;
+          }
+          
+          setStatus(`正在下载 ${images.length} 张图片...`);
+          
+          try {
+            // 逐个下载图片（不打包，避免浏览器限制）
+            let successCount = 0;
+            for (let i = 0; i < images.length; i++) {
+              const img = images[i];
+              try {
+                // base64 转 blob
+                const base64Data = img.data.split(',')[1];
+                const byteCharacters = atob(base64Data);
+                const byteNumbers = new Array(byteCharacters.length);
+                for (let j = 0; j < byteCharacters.length; j++) {
+                  byteNumbers[j] = byteCharacters.charCodeAt(j);
+                }
+                const byteArray = new Uint8Array(byteNumbers);
+                
+                // 下载
+                const blob = new Blob([byteArray], { type: 'image/png' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = img.filename;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                
+                successCount++;
+                
+                // 添加延迟，避免浏览器拦截批量下载
+                if (i < images.length - 1) {
+                  await new Promise(resolve => setTimeout(resolve, 100));
+                }
+              } catch (err) {
+                console.error(`下载图片失败: ${img.filename}`, err);
+              }
+            }
+            
+            setStatus(`成功导出 ${successCount}/${images.length} 张图片`);
+          } catch (err) {
+            setStatus('导出失败: ' + err.message);
+          }
+        }
+        
+        if (msg.type === 'error') {
+          setStatus('错误: ' + msg.message);
+        }
+      }
+    });
+  </script>
+</body>
+</html>
