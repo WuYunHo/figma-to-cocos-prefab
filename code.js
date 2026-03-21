@@ -1,10 +1,21 @@
 "use strict";
 // code.ts - Figma 插件主逻辑
 /// <reference types="@figma/plugin-typings" />
+// 全局调试日志（用于Figma桌面版无法打开控制台时）
+let debugLogs = [];
+function logDebug(msg, ...args) {
+    const fullMsg = args.length > 0 ? msg + ' ' + args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ') : msg;
+    console.log(fullMsg);
+    debugLogs.push(fullMsg);
+    // 保持最近50条日志
+    if (debugLogs.length > 50) {
+        debugLogs.shift();
+    }
+}
 // ID 管理系统
 let idCounter = 0;
-const idMap = new Map(); // 节点到 ID 的映射
-const ASSETS_BASE_PATH = "assets/sprites/"; // 图片资源基础路径
+const idMap = new Map();
+const ASSETS_BASE_PATH = "assets/sprites/";
 function generateId() {
     return ++idCounter;
 }
@@ -24,11 +35,8 @@ function generateUUID() {
 }
 // 将 Figma imageHash 转换为 UUID v4 格式（确定性）
 function hashToUUID(hash) {
-    // 清理输入，只保留十六进制字符，并填充到 32 个字符
     const cleanHash = hash.replace(/[^a-fA-F0-9]/g, '');
     const paddedHash = cleanHash.padStart(32, '0').substring(0, 32);
-    // 转换为 UUID v4 格式：xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
-    // yxxx 中的 y 需要满足变体位格式：8, 9, a, b
     const yChar = paddedHash[16];
     const yNibble = parseInt(yChar, 16);
     const variantChar = ((yNibble & 0x3) | 0x8).toString(16);
@@ -272,6 +280,7 @@ function convertNode(node, parentId, parentWidth, parentHeight, allObjects, pref
                             width: nodeWidth,
                             height: nodeHeight
                         });
+                        logDebug(`[convertNode] 注册图片: ${cleanName}_${shortHash}.png, hash=${fill.imageHash.substring(0, 8)}...`);
                     }
                 }
             }
@@ -404,6 +413,40 @@ function collectAllImages(node) {
     }
     return images;
 }
+// 生成 .meta 文件内容
+function generateMetaFile(imageInfo) {
+    const textureUUID = imageInfo.uuid;
+    const spriteFrameUUID = hashToUUID(imageInfo.imageHash + '_sprite');
+    const metaContent = {
+        ver: "1.0.0",
+        uuid: textureUUID,
+        type: "sprite",
+        wrapMode: "clamp",
+        filterMode: "bilinear",
+        subMetas: {
+            spriteFrame: {
+                ver: "1.0.3",
+                uuid: spriteFrameUUID,
+                rawTextureUuid: textureUUID,
+                trimType: "auto",
+                trimThreshold: 1,
+                rotated: false,
+                offsetX: 0,
+                offsetY: 0,
+                trimX: 0,
+                trimY: 0,
+                width: imageInfo.width,
+                height: imageInfo.height,
+                borderLeft: 0,
+                borderRight: 0,
+                borderTop: 0,
+                borderBottom: 0,
+                subMetas: {}
+            }
+        }
+    };
+    return JSON.stringify(metaContent, null, 2);
+}
 // 导出所有图片
 async function exportAllImages() {
     try {
@@ -457,7 +500,7 @@ async function exportAllImages() {
                     });
                 }
                 catch (err) {
-                    console.error(`导出图片失败: ${imgInfo.filename}`, err);
+                    logDebug(`导出图片失败: ${imgInfo.filename}`, err);
                 }
             }
         }
@@ -470,165 +513,7 @@ async function exportAllImages() {
         figma.notify(`已导出 ${exportedImages.length} 张图片`);
     }
     catch (error) {
-        console.error('导出图片失败:', error);
-        figma.ui.postMessage({
-            type: 'error',
-            message: `导出失败: ${error instanceof Error ? error.message : '未知错误'}`
-        });
-    }
-}
-// 生成 .meta 文件内容
-function generateMetaFile(imageInfo) {
-    const textureUUID = imageInfo.uuid;
-    const spriteFrameUUID = hashToUUID(imageInfo.imageHash + '_sprite');
-    const metaContent = {
-        ver: "1.0.0",
-        uuid: textureUUID,
-        type: "sprite",
-        wrapMode: "clamp",
-        filterMode: "bilinear",
-        subMetas: {
-            spriteFrame: {
-                ver: "1.0.3",
-                uuid: spriteFrameUUID,
-                rawTextureUuid: textureUUID,
-                trimType: "auto",
-                trimThreshold: 1,
-                rotated: false,
-                offsetX: 0,
-                offsetY: 0,
-                trimX: 0,
-                trimY: 0,
-                width: imageInfo.width,
-                height: imageInfo.height,
-                borderLeft: 0,
-                borderRight: 0,
-                borderTop: 0,
-                borderBottom: 0,
-                subMetas: {}
-            }
-        }
-    };
-    return JSON.stringify(metaContent, null, 2);
-}
-// 导出带 .meta 文件的图片包（包装函数，用于UI调用）
-async function exportMetaFilesWithSelection() {
-    const selection = figma.currentPage.selection;
-    if (selection.length === 0) {
-        figma.notify('请先选择一个 Frame 或组件', { error: true });
-        return;
-    }
-    const rootNode = selection[0];
-    const prefabName = rootNode.name || 'Untitled';
-    // 收集所有图片
-    const imageRegistry = new Map();
-    function collectImages(node) {
-        if ('fills' in node && node.fills !== figma.mixed && node.fills.length > 0) {
-            const fill = node.fills[0];
-            if (fill.type === 'IMAGE' && 'imageHash' in fill && fill.imageHash) {
-                const cleanName = node.name.replace(/[\\/:*?"<>|]/g, '_');
-                const shortHash = fill.imageHash.substring(0, 8);
-                const nodeWidth = 'width' in node ? node.width : 100;
-                const nodeHeight = 'height' in node ? node.height : 100;
-                if (!imageRegistry.has(fill.imageHash)) {
-                    imageRegistry.set(fill.imageHash, {
-                        nodeName: cleanName,
-                        imageHash: fill.imageHash,
-                        filename: `${cleanName}_${shortHash}.png`,
-                        uuid: hashToUUID(fill.imageHash),
-                        width: nodeWidth,
-                        height: nodeHeight
-                    });
-                }
-            }
-        }
-        if ('children' in node && node.children) {
-            for (const child of node.children) {
-                collectImages(child);
-            }
-        }
-    }
-    collectImages(rootNode);
-    await exportMetaFiles(imageRegistry, prefabName);
-}
-// 导出带 .meta 文件的图片包
-async function exportMetaFiles(imageRegistry, prefabName) {
-    try {
-        if (imageRegistry.size === 0) {
-            figma.ui.postMessage({
-                type: 'error',
-                message: '未找到任何图片资源'
-            });
-            return;
-        }
-        const imagesToExport = Array.from(imageRegistry.values());
-        if (imagesToExport.length > 100) {
-            figma.ui.postMessage({
-                type: 'error',
-                message: `图片数量过多 (${imagesToExport.length} > 100)，请分批导出`
-            });
-            return;
-        }
-        const exportedFiles = [];
-        for (const imgInfo of imagesToExport) {
-            const image = figma.getImageByHash(imgInfo.imageHash);
-            if (image) {
-                try {
-                    const bytes = await image.getBytesAsync();
-                    const base64 = figma.base64Encode(bytes);
-                    exportedFiles.push({
-                        filename: imgInfo.filename,
-                        content: `data:image/png;base64,${base64}`,
-                        type: 'image'
-                    });
-                    const metaContent = generateMetaFile(imgInfo);
-                    exportedFiles.push({
-                        filename: `${imgInfo.filename}.meta`,
-                        content: metaContent,
-                        type: 'meta'
-                    });
-                }
-                catch (err) {
-                    console.error(`导出图片失败: ${imgInfo.filename}`, err);
-                }
-            }
-        }
-        const readmeContent = `导出说明
-========
-
-1. 将图片文件和对应的 .meta 文件复制到 Cocos 项目：
-   ${ASSETS_BASE_PATH}
-
-2. 将 .prefab 文件复制到：
-   assets/prefabs/
-
-3. 在 Cocos Creator 中打开预制体，图片将自动绑定
-
-注意事项：
-- 必须同时复制 .png 和 .png.meta 文件
-- 不要修改 .meta 文件中的 uuid 字段
-- 如果图片已存在，请先删除旧文件再复制
-- 支持图片格式：PNG
-
-技术说明：
-- 图片使用基于 imageHash 的确定性 UUID
-- 相同图片在多次导出时保持相同 UUID
-- SpriteFrame 引用格式：uuid@f9941
-`;
-        exportedFiles.push({
-            filename: 'README_EXPORT.txt',
-            content: readmeContent,
-            type: 'readme'
-        });
-        figma.ui.postMessage({
-            type: 'export-meta-ready',
-            files: exportedFiles,
-            name: prefabName
-        });
-        figma.notify(`已导出 ${imagesToExport.length} 张图片及其 .meta 文件`);
-    }
-    catch (error) {
-        console.error('导出失败:', error);
+        logDebug('导出图片失败:', error);
         figma.ui.postMessage({
             type: 'error',
             message: `导出失败: ${error instanceof Error ? error.message : '未知错误'}`
@@ -683,9 +568,7 @@ async function convertToCocosPrefab() {
         // 暂时使用占位符索引，后面再修复
         // 实际上在 Cocos Creator 3.x 中，PrefabInfo 的索引需要在创建时就确定
         // 所以我们先执行 convertNode，收集所有对象，然后再添加 PrefabInfo
-        // 创建图片注册表，用于收集所有图片信息
-        const imageRegistry = new Map();
-        const rootNodeIndex = convertNode(rootNode, null, rootWidth, rootHeight, allObjects, -1, true, imageRegistry); // -1 是占位符，true 表示根节点
+        const rootNodeIndex = convertNode(rootNode, null, rootWidth, rootHeight, allObjects, -1, true); // -1 是占位符，true 表示根节点
         // 组装所有对象（Prefab 在索引 0，然后是所有节点和组件）
         const result = [prefab].concat(allObjects);
         // 现在计算 prefabInfo 的索引（在 result 的最后）
@@ -721,12 +604,170 @@ async function convertToCocosPrefab() {
         figma.notify(`已导出 ${prefabName} 为 Cocos 预制体格式`);
     }
     catch (error) {
-        console.error('转换失败:', error);
+        logDebug('转换失败:', error);
         figma.notify(`转换失败: ${error instanceof Error ? error.message : '未知错误'}`, { error: true });
     }
 }
+// 导出完整项目包（包含prefab、图片、meta文件和manifest）
+async function exportProjectPackage() {
+    try {
+        debugLogs = [];
+        logDebug('开始导出项目包');
+        const selection = figma.currentPage.selection;
+        if (selection.length === 0) {
+            figma.notify('请先选择一个 Frame 或组件', { error: true });
+            return;
+        }
+        const rootNode = selection[0];
+        const projectName = rootNode.name || 'Untitled';
+        logDebug('项目名: ' + projectName);
+        if (!('width' in rootNode) || !('height' in rootNode)) {
+            figma.notify('选中的节点必须是一个 Frame 或组件', { error: true });
+            return;
+        }
+        const imageRegistry = new Map();
+        idCounter = 0;
+        idMap.clear();
+        // 转换节点树
+        const rootWidth = rootNode.width;
+        const rootHeight = rootNode.height;
+        const allObjects = [];
+        // 创建 Prefab 根对象
+        const prefab = {
+            "__type__": "cc.Prefab",
+            "_name": projectName,
+            "_objFlags": 0,
+            "__editorExtras__": {},
+            "_native": "",
+            "data": {
+                "__id__": 1
+            },
+            "optimizationPolicy": 0,
+            "persistent": false
+        };
+        const rootNodeIndex = convertNode(rootNode, null, rootWidth, rootHeight, allObjects, -1, true, imageRegistry);
+        // 组装所有对象
+        const result = [prefab].concat(allObjects);
+        const prefabInfoIndex = result.length;
+        prefab.data.__id__ = rootNodeIndex;
+        result.push({
+            "__type__": "cc.PrefabInfo",
+            "root": { "__id__": rootNodeIndex },
+            "asset": { "__id__": 0 },
+            "fileId": generateUUID(),
+            "instance": null,
+            "targetOverrides": null,
+            "nestedPrefabInstanceRoots": null
+        });
+        for (let i = 1; i < result.length; i++) {
+            const obj = result[i];
+            if (obj && obj.__type__ === 'cc.Node') {
+                obj._prefab = { "__id__": prefabInfoIndex };
+            }
+        }
+        // 生成 manifest.json
+        const manifest = {
+            version: "1.0.0",
+            type: "cocos-project-package",
+            projectName: projectName,
+            exportedAt: new Date().toISOString(),
+            assets: {
+                prefab: {
+                    filename: `${projectName}.prefab`,
+                    mainNode: rootNodeIndex
+                },
+                images: Array.from(imageRegistry.values()).map(img => ({
+                    filename: img.filename,
+                    hash: img.imageHash,
+                    uuid: img.uuid,
+                    width: img.width,
+                    height: img.height,
+                    spriteFrameUuid: hashToUUID(img.imageHash + '_sprite')
+                }))
+            },
+            cocos: {
+                version: "3.8.7",
+                paths: {
+                    prefab: "assets/prefab/",
+                    sprites: "assets/sprites/",
+                    scene: "assets/scene/"
+                }
+            }
+        };
+        const files = [];
+        // 添加 prefab (使用正斜杠作为 ZIP 标准路径分隔符)
+        files.push({
+            path: `assets/prefab/${projectName}.prefab`,
+            content: JSON.stringify(result, null, 2),
+            type: 'prefab'
+        });
+        logDebug('准备导出文件:');
+        logDebug('- 图片数量:', imageRegistry.size);
+        logDebug('- Prefab:', projectName);
+        // 导出图片和 meta
+        logDebug('开始导出图片...');
+        for (const [hash, imgInfo] of imageRegistry) {
+            logDebug(`处理图片: ${imgInfo.filename}, hash: ${hash.substring(0, 8)}...`);
+            const image = figma.getImageByHash(hash);
+            logDebug(`  - getImageByHash 结果:`, image ? '成功' : 'null');
+            if (image) {
+                try {
+                    logDebug(`  - 正在获取 bytes...`);
+                    const bytes = await image.getBytesAsync();
+                    logDebug(`  - 获取 bytes 成功: ${bytes.length} 字节`);
+                    const metaContent = generateMetaFile(imgInfo);
+                    files.push({
+                        path: `assets/sprites/${imgInfo.filename}`,
+                        content: bytes,
+                        type: 'image'
+                    });
+                    logDebug(`  - 已添加图片文件: assets/sprites/${imgInfo.filename}`);
+                    files.push({
+                        path: `assets/sprites/${imgInfo.filename}.meta`,
+                        content: metaContent,
+                        type: 'meta'
+                    });
+                    logDebug(`  - 已添加 meta 文件: assets/sprites/${imgInfo.filename}.meta`);
+                }
+                catch (err) {
+                    logDebug(`导出图片失败: ${imgInfo.filename}`, err);
+                }
+            }
+            else {
+                logDebug(`  - 警告: 找不到图片 hash=${hash.substring(0, 8)}...`);
+            }
+        }
+        logDebug(`导出完成，总共 ${files.length} 个文件`);
+        // 添加 manifest
+        files.push({
+            path: 'manifest.json',
+            content: JSON.stringify(manifest, null, 2),
+            type: 'manifest'
+        });
+        // 发送到 UI 层打包
+        logDebug(`发送给UI: ${files.length} 个文件`);
+        figma.ui.postMessage({
+            type: 'export-project-package',
+            projectName: projectName,
+            files: files.map(f => ({
+                path: f.path,
+                content: f.type === 'image'
+                    ? figma.base64Encode(f.content)
+                    : f.content,
+                type: f.type,
+                encoding: f.type === 'image' ? 'base64' : 'utf8'
+            })),
+            debugLogs: debugLogs.join('\n')
+        });
+        figma.notify(`项目包 ${projectName} 已准备好导出`);
+    }
+    catch (error) {
+        logDebug('导出项目包失败:', error);
+        figma.notify(`导出失败: ${error instanceof Error ? error.message : '未知错误'}`, { error: true });
+    }
+}
 // 插件入口
-figma.showUI(__html__, { width: 300, height: 200 });
+figma.showUI(__html__, { width: 300, height: 250 });
 // 监听消息
 figma.ui.onmessage = async (msg) => {
     if (msg.type === 'export') {
@@ -735,8 +776,8 @@ figma.ui.onmessage = async (msg) => {
     if (msg.type === 'export-images') {
         await exportAllImages();
     }
-    if (msg.type === 'export-meta') {
-        await exportMetaFilesWithSelection();
+    if (msg.type === 'export-project-package') {
+        await exportProjectPackage();
     }
     if (msg.type === 'close') {
         figma.closePlugin();

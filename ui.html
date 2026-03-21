@@ -1,6 +1,161 @@
 <!DOCTYPE html>
 <html>
 <head>
+  <!-- SimpleZIP - Minimal ZIP generator for Figma plugin -->
+  <script>
+  (function() {
+    'use strict';
+    
+    // CRC32 table
+    var CRC32_TABLE = new Uint32Array(256);
+    for (var i = 0; i < 256; i++) {
+      var c = i;
+      for (var j = 0; j < 8; j++) {
+        c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      CRC32_TABLE[i] = c;
+    }
+    
+    function crc32(data) {
+      var crc = 0xFFFFFFFF;
+      for (var i = 0; i < data.length; i++) {
+        crc = CRC32_TABLE[(crc ^ data[i]) & 0xFF] ^ (crc >>> 8);
+      }
+      return crc ^ 0xFFFFFFFF;
+    }
+    
+    function stringToBytes(str) {
+      return new TextEncoder().encode(str);
+    }
+    
+    // Write little-endian values
+    function writeLE4(view, offset, val) {
+      view.setUint32(offset, val, true);
+    }
+    function writeLE2(view, offset, val) {
+      view.setUint16(offset, val, true);
+    }
+    
+    window.SimpleZIP = {
+      create: function(files) {
+        if (!files || files.length === 0) {
+          throw new Error('No files to zip');
+        }
+        
+        // Store all file data
+        var localFiles = [];
+        var centralDir = [];
+        var currentOffset = 0;
+        
+        for (var i = 0; i < files.length; i++) {
+          var file = files[i];
+          var filename = file.name.replace(/\\/g, '/'); // Normalize to forward slashes
+          var nameBytes = stringToBytes(filename);
+          
+          // Convert content
+          var content;
+          if (file.content instanceof Uint8Array) {
+            content = file.content;
+          } else if (typeof file.content === 'string') {
+            content = stringToBytes(file.content);
+          } else {
+            content = new Uint8Array(0);
+          }
+          
+          var fileCRC = crc32(content);
+          var uncompressedSize = content.length;
+          var nameLen = nameBytes.length;
+          
+          // Local file header (30 bytes + filename + content)
+          var localHeaderSize = 30 + nameLen;
+          var localFile = new Uint8Array(localHeaderSize + uncompressedSize);
+          var localView = new DataView(localFile.buffer);
+          
+          // Write local file header
+          writeLE4(localView, 0, 0x04034B50);  // Signature
+          writeLE2(localView, 4, 20);          // Version needed
+          writeLE2(localView, 6, 0);           // Flags
+          writeLE2(localView, 8, 0);           // Compression (STORE)
+          writeLE2(localView, 10, 0);          // Mod time
+          writeLE2(localView, 12, 0);          // Mod date
+          writeLE4(localView, 14, fileCRC);    // CRC32
+          writeLE4(localView, 18, uncompressedSize); // Compressed size
+          writeLE4(localView, 22, uncompressedSize); // Uncompressed size
+          writeLE2(localView, 26, nameLen);    // Name length
+          writeLE2(localView, 28, 0);          // Extra length
+          
+          // Copy filename
+          localFile.set(nameBytes, 30);
+          
+          // Copy content
+          localFile.set(content, 30 + nameLen);
+          
+          localFiles.push(localFile);
+          
+          // Central directory entry (46 bytes + filename)
+          var cdEntry = new Uint8Array(46 + nameLen);
+          var cdView = new DataView(cdEntry.buffer);
+          
+          writeLE4(cdView, 0, 0x02014B50);     // Signature
+          writeLE2(cdView, 4, 20);             // Version made by
+          writeLE2(cdView, 6, 20);             // Version needed
+          writeLE2(cdView, 8, 0);              // Flags
+          writeLE2(cdView, 10, 0);             // Compression
+          writeLE2(cdView, 12, 0);             // Mod time
+          writeLE2(cdView, 14, 0);             // Mod date
+          writeLE4(cdView, 16, fileCRC);       // CRC32
+          writeLE4(cdView, 20, uncompressedSize); // Compressed size
+          writeLE4(cdView, 24, uncompressedSize); // Uncompressed size
+          writeLE2(cdView, 28, nameLen);       // Name length
+          writeLE2(cdView, 30, 0);             // Extra length
+          writeLE2(cdView, 32, 0);             // Comment length
+          writeLE2(cdView, 34, 0);             // Disk number
+          writeLE2(cdView, 36, 0);             // Internal attrs
+          writeLE4(cdView, 38, 0);             // External attrs
+          writeLE4(cdView, 42, currentOffset); // Local header offset
+          
+          cdEntry.set(nameBytes, 46);
+          centralDir.push(cdEntry);
+          
+          currentOffset += localFile.length;
+        }
+        
+        // Combine all parts
+        var centralDirSize = centralDir.reduce(function(sum, entry) { return sum + entry.length; }, 0);
+        var totalSize = localFiles.reduce(function(sum, f) { return sum + f.length; }, 0) + centralDirSize + 22;
+        
+        var zipData = new Uint8Array(totalSize);
+        var pos = 0;
+        
+        // Write local files
+        for (var i = 0; i < localFiles.length; i++) {
+          zipData.set(localFiles[i], pos);
+          pos += localFiles[i].length;
+        }
+        
+        // Write central directory
+        var centralDirOffset = pos;
+        for (var i = 0; i < centralDir.length; i++) {
+          zipData.set(centralDir[i], pos);
+          pos += centralDir[i].length;
+        }
+        
+        // Write end of central directory
+        var eocdView = new DataView(zipData.buffer, pos, 22);
+        writeLE4(eocdView, 0, 0x06054B50);   // Signature
+        writeLE2(eocdView, 4, 0);            // Disk number
+        writeLE2(eocdView, 6, 0);            // Central dir disk
+        writeLE2(eocdView, 8, files.length); // Entries on disk
+        writeLE2(eocdView, 10, files.length); // Total entries
+        writeLE4(eocdView, 12, centralDirSize); // Central dir size
+        writeLE4(eocdView, 16, centralDirOffset); // Central dir offset
+        writeLE2(eocdView, 20, 0);           // Comment length
+        
+         return zipData;
+      }
+    };
+  })();
+  </script>
   <style>
     body {
       font-family: 'Inter', sans-serif;
@@ -45,9 +200,8 @@
   <p class="info">选择 Frame 或组件后点击导出</p>
   <button id="export">导出为 Cocos 预制体</button>
   <button id="exportImages" class="secondary">导出所有图片</button>
-  <button id="exportMeta" class="secondary">导出图片包(含绑定)</button>
+  <button id="exportProject" class="secondary">导出项目包</button>
   <button id="close">关闭</button>
-  <div class="info">图片将导出到 assets/sprites/ 文件夹</div>
   <div id="status" class="status"></div>
   
   <script>
@@ -66,12 +220,12 @@
       setStatus('正在收集图片...');
       parent.postMessage({ pluginMessage: { type: 'export-images' } }, '*');
     };
-    
-    document.getElementById('exportMeta').onclick = () => {
-      setStatus('正在生成图片绑定包...');
-      parent.postMessage({ pluginMessage: { type: 'export-meta' } }, '*');
+
+    document.getElementById('exportProject').onclick = () => {
+      setStatus('正在准备项目包...');
+      parent.postMessage({ pluginMessage: { type: 'export-project-package' } }, '*');
     };
-    
+
     document.getElementById('close').onclick = () => {
       parent.postMessage({ pluginMessage: { type: 'close' } }, '*');
     };
@@ -87,42 +241,6 @@
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    }
-    
-    // 下载 README 文件
-    function downloadReadme() {
-      const readmeContent = `# Figma to Cocos Creator - 导出说明
-
-## 文件放置位置
-
-### 1. 图片资源
-将所有导出的图片文件放置到:
-\`\`\`
-assets/sprites/
-\`\`\`
-
-### 2. 预制体文件
-将 .prefab 文件放置到:
-\`\`\`
-assets/prefabs/
-\`\`\`
-
-## Cocos Creator 导入步骤
-
-1. 打开 Cocos Creator 项目
-2. 在 assets 目录下创建 sprites 文件夹（如果不存在）
-3. 将所有导出的图片文件拖入 sprites 文件夹
-4. 在 assets 目录下创建 prefabs 文件夹（如果不存在）
-5. 将 .prefab 文件拖入 prefabs 文件夹
-6. 在场景中使用：从 prefabs 文件夹拖动预制体到场景中
-
-## 注意事项
-
-- 图片文件名保持不变，以确保引用正确
-- 预制体中的图片引用依赖文件路径，请勿随意移动图片位置
-- 首次导入后，Cocos Creator 会自动处理图片资源的导入
-`;
-      downloadFile('README_EXPORT.txt', readmeContent, 'text/plain');
     }
     
     // 接收来自 code.ts 的消息
@@ -155,9 +273,6 @@ assets/prefabs/
           }
           
           setStatus(`正在下载 ${images.length} 张图片...`);
-          
-          // 下载 README 文件
-          downloadReadme();
           
           try {
             // 逐个下载图片（不打包，避免浏览器限制）
@@ -202,54 +317,82 @@ assets/prefabs/
           }
         }
         
-        if (msg.type === 'export-meta-ready') {
+        if (msg.type === 'export-project-package') {
+          const projectName = msg.projectName;
           const files = msg.files;
+          const debugLogs = msg.debugLogs || '';
+
+          // 在状态栏显示调试信息
+          console.log('[UI] 收到导出项目包消息:', projectName);
+          console.log('[UI] 文件数量:', files.length);
+          console.log('[UI] 调试日志:\n', debugLogs);
           
+          // 显示简化的调试信息
+          const imageFiles = files.filter(f => f.type === 'image');
+          const statusMsg = `准备导出: ${files.length}个文件\n图片: ${imageFiles.length}个`;
+          setStatus(statusMsg);
+
           if (files.length === 0) {
-            setStatus('未找到任何图片');
+            setStatus('未找到任何资源');
             return;
           }
-          
-          setStatus(`正在下载 ${files.filter(f => f.type === 'image').length} 张图片及 .meta 文件...`);
-          
+
+          const imageCount = files.filter(f => f.type === 'image').length;
+          setStatus(`正在打包 ${files.length} 个文件...`);
+
           try {
-            let successCount = 0;
-            for (let i = 0; i < files.length; i++) {
-              const file = files[i];
-              try {
-                if (file.type === 'image') {
-                  // base64 转 blob
-                  const base64Data = file.content.split(',')[1];
-                  const byteCharacters = atob(base64Data);
-                  const byteNumbers = new Array(byteCharacters.length);
-                  for (let j = 0; j < byteCharacters.length; j++) {
-                    byteNumbers[j] = byteCharacters.charCodeAt(j);
-                  }
-                  const byteArray = new Uint8Array(byteNumbers);
-                  const blob = new Blob([byteArray], { type: 'image/png' });
-                  downloadFile(file.filename, blob, 'image/png');
-                } else {
-                  // meta 或 readme 文件直接下载文本
-                  downloadFile(file.filename, file.content, 'text/plain');
+            // 准备ZIP文件列表
+            const zipFiles = [];
+            
+            for (const file of files) {
+              console.log(`[UI] 处理文件: ${file.path}, type: ${file.type}`);
+              if (file.type === 'image') {
+                // base64转二进制
+                const base64Data = file.content;
+                const byteCharacters = atob(base64Data);
+                const byteNumbers = new Array(byteCharacters.length);
+                for (let i = 0; i < byteCharacters.length; i++) {
+                  byteNumbers[i] = byteCharacters.charCodeAt(i);
                 }
-                
-                successCount++;
-                
-                // 添加延迟，避免浏览器拦截批量下载
-                if (i < files.length - 1) {
-                  await new Promise(resolve => setTimeout(resolve, 100));
-                }
-              } catch (err) {
-                console.error(`下载失败: ${file.filename}`, err);
+                const byteArray = new Uint8Array(byteNumbers);
+                zipFiles.push({
+                  name: file.path,
+                  content: byteArray
+                });
+                console.log(`[UI] 已添加图片: ${file.path}, size: ${byteArray.length} bytes`);
+              } else {
+                // 文本文件
+                zipFiles.push({
+                  name: file.path,
+                  content: file.content
+                });
+                console.log(`[UI] 已添加文本: ${file.path}`);
               }
             }
+
+            console.log('[UI] 开始生成ZIP...');
+            // 使用SimpleZIP生成ZIP
+            const zipData = SimpleZIP.create(zipFiles);
+            console.log('[UI] ZIP生成完成, size:', zipData.length, 'bytes');
+            const blob = new Blob([zipData], { type: 'application/zip' });
             
-            setStatus(`成功导出 ${Math.floor(successCount/2)} 张图片及其 .meta 文件`);
+            // 下载ZIP
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${projectName}-cocos-package.zip`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+
+            setStatus(`✅ ${projectName}.zip 已下载 (${zipFiles.length} 个文件)\n使用CLI导入`);
           } catch (err) {
-            setStatus('导出失败: ' + err.message);
+            setStatus('打包失败: ' + err.message);
+            console.error(err);
           }
         }
-        
+
         if (msg.type === 'error') {
           setStatus('错误: ' + msg.message);
         }
