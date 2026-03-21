@@ -4,6 +4,7 @@
 // ID 管理系统
 let idCounter = 0;
 const idMap = new Map<SceneNode, number>(); // 节点到 ID 的映射
+const ASSETS_BASE_PATH = "assets/sprites/"; // 图片资源基础路径
 
 function generateId(): number {
     return ++idCounter;
@@ -23,6 +24,21 @@ function generateUUID(): string {
         const v = c === 'x' ? r : (r & 0x3 | 0x8);
         return v.toString(16);
     });
+}
+
+// 将 Figma imageHash 转换为 UUID v4 格式（确定性）
+function hashToUUID(hash: string): string {
+    // 清理输入，只保留十六进制字符，并填充到 32 个字符
+    const cleanHash = hash.replace(/[^a-fA-F0-9]/g, '');
+    const paddedHash = cleanHash.padStart(32, '0').substring(0, 32);
+    
+    // 转换为 UUID v4 格式：xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
+    // yxxx 中的 y 需要满足变体位格式：8, 9, a, b
+    const yChar = paddedHash[16];
+    const yNibble = parseInt(yChar, 16);
+    const variantChar = ((yNibble & 0x3) | 0x8).toString(16);
+    
+    return `${paddedHash.slice(0, 8)}-${paddedHash.slice(8, 12)}-4${paddedHash.slice(13, 16)}-${variantChar}${paddedHash.slice(17, 20)}-${paddedHash.slice(20, 32)}`;
 }
 
 // 颜色转换：Figma RGB/RGBA -> Cocos Color
@@ -96,7 +112,8 @@ function convertNode(
     parentHeight: number,
     allObjects: any[],
     prefabInfoIndex: number,
-    isRootNode: boolean = false
+    isRootNode: boolean = false,
+    imageRegistry?: Map<string, ImageInfo>
 ): number {
     const nodeId = getNodeId(node);
     const nodeWidth = 'width' in node ? node.width : 100;
@@ -277,6 +294,42 @@ function convertNode(
         const spriteIndex = allObjects.length + 1;
         const compPrefabInfoIndex3 = spriteIndex + 1;
         
+        // 确定 SpriteFrame 的 UUID
+        let spriteFrameUUID: string;
+        
+        // 检查是否是图片填充
+        if ('fills' in node && node.fills !== figma.mixed && node.fills.length > 0) {
+            const fill = node.fills[0];
+            if (fill.type === 'IMAGE' && 'imageHash' in fill && fill.imageHash) {
+                // 图片节点：使用基于 imageHash 的确定性 UUID
+                spriteFrameUUID = hashToUUID(fill.imageHash + '_sprite');
+                
+                // 注册到 imageRegistry（如果提供）
+                if (imageRegistry) {
+                    // 清理节点名中的非法字符
+                    const cleanName = node.name.replace(/[\\/:*?"<>|]/g, '_');
+                    const shortHash = fill.imageHash.substring(0, 8);
+                    
+                    if (!imageRegistry.has(fill.imageHash)) {
+                        imageRegistry.set(fill.imageHash, {
+                            nodeName: cleanName,
+                            imageHash: fill.imageHash,
+                            filename: `${cleanName}_${shortHash}.png`,
+                            uuid: hashToUUID(fill.imageHash),
+                            width: nodeWidth,
+                            height: nodeHeight
+                        });
+                    }
+                }
+            } else {
+                // 纯色填充：使用随机 UUID
+                spriteFrameUUID = generateUUID();
+            }
+        } else {
+            // 无填充：使用随机 UUID
+            spriteFrameUUID = generateUUID();
+        }
+        
         const sprite: any = {
             "__type__": "cc.Sprite",
             "_name": "",
@@ -298,7 +351,7 @@ function convertNode(
                 "a": 255
             },
             "_spriteFrame": {
-                "__uuid__": generateUUID() + "@f9941",
+                "__uuid__": spriteFrameUUID + "@f9941",
                 "__expectedType__": "cc.SpriteFrame"
             },
             "_type": 0,
@@ -365,7 +418,7 @@ function convertNode(
     if ('children' in node) {
         const children = node.children;
         for (const child of children) {
-            const childNodeIndex = convertNode(child, nodeIndex, nodeWidth, nodeHeight, allObjects, prefabInfoIndex, false);
+            const childNodeIndex = convertNode(child, nodeIndex, nodeWidth, nodeHeight, allObjects, prefabInfoIndex, false, imageRegistry);
             // 更新父节点的 children 数组
             cocosNode._children.push({ "__id__": childNodeIndex });
         }
@@ -379,6 +432,9 @@ interface ImageInfo {
     nodeName: string;
     imageHash: string;
     filename: string;
+    uuid: string;
+    width: number;
+    height: number;
 }
 
 // 收集所有图片节点（递归）
@@ -392,10 +448,15 @@ function collectAllImages(node: SceneNode): ImageInfo[] {
             // 清理节点名中的非法字符
             const cleanName = node.name.replace(/[\\/:*?"<>|]/g, '_');
             const shortHash = fill.imageHash.substring(0, 8);
+            const nodeWidth = 'width' in node ? node.width : 100;
+            const nodeHeight = 'height' in node ? node.height : 100;
             images.push({
                 nodeName: cleanName,
                 imageHash: fill.imageHash,
-                filename: `${cleanName}_${shortHash}.png`
+                filename: `${cleanName}_${shortHash}.png`,
+                uuid: generateUUID(),
+                width: nodeWidth,
+                height: nodeHeight
             });
         }
     }
@@ -494,6 +555,184 @@ async function exportAllImages() {
     }
 }
 
+// 生成 .meta 文件内容
+function generateMetaFile(imageInfo: ImageInfo): string {
+    const textureUUID = imageInfo.uuid;
+    const spriteFrameUUID = hashToUUID(imageInfo.imageHash + '_sprite');
+    
+    const metaContent = {
+        ver: "1.0.0",
+        uuid: textureUUID,
+        type: "sprite",
+        wrapMode: "clamp",
+        filterMode: "bilinear",
+        subMetas: {
+            spriteFrame: {
+                ver: "1.0.3",
+                uuid: spriteFrameUUID,
+                rawTextureUuid: textureUUID,
+                trimType: "auto",
+                trimThreshold: 1,
+                rotated: false,
+                offsetX: 0,
+                offsetY: 0,
+                trimX: 0,
+                trimY: 0,
+                width: imageInfo.width,
+                height: imageInfo.height,
+                borderLeft: 0,
+                borderRight: 0,
+                borderTop: 0,
+                borderBottom: 0,
+                subMetas: {}
+            }
+        }
+    };
+    
+    return JSON.stringify(metaContent, null, 2);
+}
+
+// 导出带 .meta 文件的图片包（包装函数，用于UI调用）
+async function exportMetaFilesWithSelection() {
+    const selection = figma.currentPage.selection;
+    if (selection.length === 0) {
+        figma.notify('请先选择一个 Frame 或组件', { error: true });
+        return;
+    }
+    
+    const rootNode = selection[0];
+    const prefabName = rootNode.name || 'Untitled';
+    
+    // 收集所有图片
+    const imageRegistry = new Map<string, ImageInfo>();
+    
+    function collectImages(node: SceneNode) {
+        if ('fills' in node && node.fills !== figma.mixed && node.fills.length > 0) {
+            const fill = node.fills[0];
+            if (fill.type === 'IMAGE' && 'imageHash' in fill && fill.imageHash) {
+                const cleanName = node.name.replace(/[\\/:*?"<>|]/g, '_');
+                const shortHash = fill.imageHash.substring(0, 8);
+                const nodeWidth = 'width' in node ? node.width : 100;
+                const nodeHeight = 'height' in node ? node.height : 100;
+                
+                if (!imageRegistry.has(fill.imageHash)) {
+                    imageRegistry.set(fill.imageHash, {
+                        nodeName: cleanName,
+                        imageHash: fill.imageHash,
+                        filename: `${cleanName}_${shortHash}.png`,
+                        uuid: hashToUUID(fill.imageHash),
+                        width: nodeWidth,
+                        height: nodeHeight
+                    });
+                }
+            }
+        }
+        
+        if ('children' in node && node.children) {
+            for (const child of node.children) {
+                collectImages(child);
+            }
+        }
+    }
+    
+    collectImages(rootNode);
+    await exportMetaFiles(imageRegistry, prefabName);
+}
+
+// 导出带 .meta 文件的图片包
+async function exportMetaFiles(imageRegistry: Map<string, ImageInfo>, prefabName: string) {
+    try {
+        if (imageRegistry.size === 0) {
+            figma.ui.postMessage({
+                type: 'error',
+                message: '未找到任何图片资源'
+            });
+            return;
+        }
+        
+        const imagesToExport = Array.from(imageRegistry.values());
+        
+        if (imagesToExport.length > 100) {
+            figma.ui.postMessage({
+                type: 'error',
+                message: `图片数量过多 (${imagesToExport.length} > 100)，请分批导出`
+            });
+            return;
+        }
+        
+        const exportedFiles: Array<{ filename: string; content: string; type: 'image' | 'meta' | 'readme' }> = [];
+        
+        for (const imgInfo of imagesToExport) {
+            const image = figma.getImageByHash(imgInfo.imageHash);
+            
+            if (image) {
+                try {
+                    const bytes = await image.getBytesAsync();
+                    const base64 = figma.base64Encode(bytes);
+                    
+                    exportedFiles.push({
+                        filename: imgInfo.filename,
+                        content: `data:image/png;base64,${base64}`,
+                        type: 'image'
+                    });
+                    
+                    const metaContent = generateMetaFile(imgInfo);
+                    exportedFiles.push({
+                        filename: `${imgInfo.filename}.meta`,
+                        content: metaContent,
+                        type: 'meta'
+                    });
+                } catch (err) {
+                    console.error(`导出图片失败: ${imgInfo.filename}`, err);
+                }
+            }
+        }
+        
+        const readmeContent = `导出说明
+========
+
+1. 将图片文件和对应的 .meta 文件复制到 Cocos 项目：
+   ${ASSETS_BASE_PATH}
+
+2. 将 .prefab 文件复制到：
+   assets/prefabs/
+
+3. 在 Cocos Creator 中打开预制体，图片将自动绑定
+
+注意事项：
+- 必须同时复制 .png 和 .png.meta 文件
+- 不要修改 .meta 文件中的 uuid 字段
+- 如果图片已存在，请先删除旧文件再复制
+- 支持图片格式：PNG
+
+技术说明：
+- 图片使用基于 imageHash 的确定性 UUID
+- 相同图片在多次导出时保持相同 UUID
+- SpriteFrame 引用格式：uuid@f9941
+`;
+        
+        exportedFiles.push({
+            filename: 'README_EXPORT.txt',
+            content: readmeContent,
+            type: 'readme'
+        });
+        
+        figma.ui.postMessage({
+            type: 'export-meta-ready',
+            files: exportedFiles,
+            name: prefabName
+        });
+        
+        figma.notify(`已导出 ${imagesToExport.length} 张图片及其 .meta 文件`);
+    } catch (error) {
+        console.error('导出失败:', error);
+        figma.ui.postMessage({
+            type: 'error',
+            message: `导出失败: ${error instanceof Error ? error.message : '未知错误'}`
+        });
+    }
+}
+
 // 主函数：转换选中的节点为 Cocos 预制体
 async function convertToCocosPrefab() {
     try {
@@ -552,7 +791,10 @@ async function convertToCocosPrefab() {
         // 实际上在 Cocos Creator 3.x 中，PrefabInfo 的索引需要在创建时就确定
         // 所以我们先执行 convertNode，收集所有对象，然后再添加 PrefabInfo
         
-        const rootNodeIndex = convertNode(rootNode, null, rootWidth, rootHeight, allObjects, -1, true); // -1 是占位符，true 表示根节点
+        // 创建图片注册表，用于收集所有图片信息
+        const imageRegistry = new Map<string, ImageInfo>();
+        
+        const rootNodeIndex = convertNode(rootNode, null, rootWidth, rootHeight, allObjects, -1, true, imageRegistry); // -1 是占位符，true 表示根节点
         
         // 组装所有对象（Prefab 在索引 0，然后是所有节点和组件）
         const result = [prefab].concat(allObjects);
@@ -609,6 +851,9 @@ figma.ui.onmessage = async (msg: any) => {
     }
     if (msg.type === 'export-images') {
         await exportAllImages();
+    }
+    if (msg.type === 'export-meta') {
+        await exportMetaFilesWithSelection();
     }
     if (msg.type === 'close') {
         figma.closePlugin();
